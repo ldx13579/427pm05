@@ -25,6 +25,9 @@ app.use('/api/posts', require('./routes/posts'));
 app.use('/api/comments', require('./routes/comments'));
 app.use('/api/categories', require('./routes/categories'));
 app.use('/api/stats', require('./routes/stats'));
+app.use('/api/reports', require('./routes/reports'));
+app.use('/api/chapters', require('./routes/chapters'));
+app.use('/api/reputations', require('./routes/reputations'));
 
 app.use((err, req, res, next) => {
   console.error(err.stack);

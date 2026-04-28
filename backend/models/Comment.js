@@ -44,6 +44,79 @@ const commentSchema = new mongoose.Schema({
   isTop: {
     type: Boolean,
     default: false
+  },
+  moderationStatus: {
+    type: String,
+    enum: ['auto_approved', 'pending_review', 'rejected', 'approved'],
+    default: 'auto_approved'
+  },
+  reviewedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  reviewedAt: {
+    type: Date,
+    default: null
+  },
+  reviewReason: {
+    type: String,
+    default: ''
+  },
+  isAggressive: {
+    type: Boolean,
+    default: false
+  },
+  aggressiveScore: {
+    type: Number,
+    default: 0,
+    min: 0,
+    max: 100
+  },
+  aggressiveTypes: [{
+    type: String,
+    enum: [
+      'insult',
+      'threat',
+      'hate_speech',
+      'harassment',
+      'spam',
+      'duplicate',
+      'other'
+    ]
+  }],
+  detectedBy: {
+    type: String,
+    enum: ['rule_based', 'ml_model', 'human_review', 'user_report'],
+    default: 'rule_based'
+  },
+  originalContent: {
+    type: String,
+    default: ''
+  },
+  isAutoHidden: {
+    type: Boolean,
+    default: false
+  },
+  autoHiddenReason: {
+    type: String,
+    default: ''
+  },
+  reportsCount: {
+    type: Number,
+    default: 0
+  },
+  ip: {
+    type: String,
+    default: ''
+  },
+  userAgent: {
+    type: String,
+    default: ''
+  },
+  deviceFingerprint: {
+    type: String,
+    default: ''
   }
 }, {
   timestamps: true,

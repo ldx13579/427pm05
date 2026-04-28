@@ -2,6 +2,8 @@ const marked = require('marked');
 const mongoose = require('mongoose');
 const { Post, User, Category, Comment, Like, Collect } = require('../models');
 const { xss } = require('../utils/security');
+const { analyzeForTechnical, calculatePostQuality } = require('../utils/contentAnalysis');
+const { addTechnicalReputation, addHarmonyReputation } = require('../utils/reputation');
 
 const createPost = async (req, res) => {
   try {
@@ -202,6 +204,26 @@ const updatePost = async (req, res) => {
       return res.status(403).json({ message: '无权编辑此帖子' });
     }
 
+    if (post.isAuthorEditDisabled && 
+        req.user.role !== 'admin' && 
+        req.user.role !== 'moderator') {
+      return res.status(403).json({ 
+        message: '帖子处于冷静期，作者暂时无法编辑',
+        isCooling: true
+      });
+    }
+
+    if (post.isCooling && 
+        post.authorId.toString() === req.user._id.toString() &&
+        req.user.role !== 'admin' && 
+        req.user.role !== 'moderator') {
+      return res.status(403).json({ 
+        message: '帖子处于冷静期，暂时无法编辑',
+        isCooling: true,
+        coolingEndAt: post.coolingEndAt
+      });
+    }
+
     if (categoryId) {
       const category = await Category.findById(categoryId);
       if (!category || !category.isActive) {
@@ -215,6 +237,10 @@ const updatePost = async (req, res) => {
       updateData.content = content;
       updateData.htmlContent = marked.parse(content);
       updateData.summary = content.replace(/[#*`\[\]\(\)>\-]/g, '').substring(0, 200);
+
+      const technicalAnalysis = analyzeForTechnical(content, tags || post.tags);
+      updateData.isTechnicalPost = technicalAnalysis.isTechnical;
+      updateData.technicalTags = technicalAnalysis.technicalTags;
     }
     if (categoryId) updateData.categoryId = categoryId;
     if (tags !== undefined) updateData.tags = tags;
@@ -357,25 +383,67 @@ const toggleTop = async (req, res) => {
 };
 
 const toggleFeatured = async (req, res) => {
+  const session = await mongoose.startSession();
+
   try {
-    const { postId } = req.params;
+    await session.withTransaction(async () => {
+      const { postId } = req.params;
 
-    const post = await Post.findById(postId);
+      const post = await Post.findById(postId).session(session);
 
-    if (!post) {
-      return res.status(404).json({ message: '帖子不存在' });
-    }
+      if (!post) {
+        return res.status(404).json({ message: '帖子不存在' });
+      }
 
-    post.isFeatured = !post.isFeatured;
-    await post.save();
+      const wasFeatured = post.isFeatured;
+      post.isFeatured = !post.isFeatured;
+      await post.save({ session });
 
-    res.status(200).json({
-      message: post.isFeatured ? '帖子已加精' : '帖子已取消加精',
-      isFeatured: post.isFeatured
+      if (post.isFeatured && !wasFeatured) {
+        await addTechnicalReputation(post.authorId, 'post_featured', {
+          session,
+          referenceType: 'post',
+          referenceId: post._id,
+          grantedBy: req.user._id,
+          isAutomated: false,
+          description: `帖子"${post.title}"被加精获得声望`
+        });
+
+        const qualityResult = calculatePostQuality(post);
+        if (qualityResult.isQualityPost) {
+          await Post.findByIdAndUpdate(
+            postId,
+            {
+              $set: {
+                isQualityPost: true,
+                qualityScore: qualityResult.qualityScore
+              }
+            },
+            { session }
+          );
+        }
+      } else if (!post.isFeatured && wasFeatured) {
+        await addTechnicalReputation(post.authorId, 'spam_behavior', {
+          session,
+          referenceType: 'post',
+          referenceId: post._id,
+          grantedBy: req.user._id,
+          isAutomated: false,
+          points: -50,
+          description: `帖子"${post.title}"被取消加精扣除声望`
+        });
+      }
+
+      res.status(200).json({
+        message: post.isFeatured ? '帖子已加精' : '帖子已取消加精',
+        isFeatured: post.isFeatured
+      });
     });
   } catch (error) {
     console.error('加精帖子错误:', error);
     res.status(500).json({ message: '操作失败' });
+  } finally {
+    await session.endSession();
   }
 };
 

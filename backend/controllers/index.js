@@ -4,6 +4,9 @@ const postController = require('./postController');
 const commentController = require('./commentController');
 const categoryController = require('./categoryController');
 const statController = require('./statController');
+const reportController = require('./reportController');
+const chapterController = require('./chapterController');
+const reputationController = require('./reputationController');
 
 module.exports = {
   authController,
@@ -11,5 +14,8 @@ module.exports = {
   postController,
   commentController,
   categoryController,
-  statController
+  statController,
+  reportController,
+  chapterController,
+  reputationController
 };

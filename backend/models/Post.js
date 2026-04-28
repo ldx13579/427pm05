@@ -79,6 +79,100 @@ const postSchema = new mongoose.Schema({
   lastCommentedAt: {
     type: Date,
     default: Date.now
+  },
+  isCooling: {
+    type: Boolean,
+    default: false
+  },
+  coolingReason: {
+    type: String,
+    enum: [
+      'aggressive_comments',
+      'multiple_reports',
+      'controversial_topic',
+      'duplicate_posts',
+      'manual_cooling',
+      'other'
+    ],
+    default: null
+  },
+  coolingStartedAt: {
+    type: Date,
+    default: null
+  },
+  coolingEndAt: {
+    type: Date,
+    default: null
+  },
+  coolingBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  reportsCount: {
+    type: Number,
+    default: 0
+  },
+  recentReports: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Report'
+  }],
+  aggressiveCommentsCount: {
+    type: Number,
+    default: 0
+  },
+  lastAggressiveCommentAt: {
+    type: Date,
+    default: null
+  },
+  isAuthorEditDisabled: {
+    type: Boolean,
+    default: false
+  },
+  isSerialized: {
+    type: Boolean,
+    default: false
+  },
+  totalChapters: {
+    type: Number,
+    default: 0
+  },
+  publishedChapters: {
+    type: Number,
+    default: 0
+  },
+  lastChapterUpdatedAt: {
+    type: Date,
+    default: null
+  },
+  isChapterPaid: {
+    type: Boolean,
+    default: false
+  },
+  totalWordCount: {
+    type: Number,
+    default: 0
+  },
+  totalReadingTime: {
+    type: Number,
+    default: 0
+  },
+  isQualityPost: {
+    type: Boolean,
+    default: false
+  },
+  qualityScore: {
+    type: Number,
+    default: 0,
+    min: 0,
+    max: 100
+  },
+  technicalTags: [{
+    type: String
+  }],
+  isTechnicalPost: {
+    type: Boolean,
+    default: false
   }
 }, {
   timestamps: true,

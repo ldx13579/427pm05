@@ -1,6 +1,8 @@
 const mongoose = require('mongoose');
 const { Comment, Post, User, Like } = require('../models');
 const { xss } = require('../utils/security');
+const { analyzeContent, shouldAutoHide, needsReview, shouldEnterCoolingPeriod } = require('../utils/contentAnalysis');
+const { addHarmonyReputation } = require('../utils/reputation');
 
 const createComment = async (req, res) => {
   const session = await mongoose.startSession();
@@ -42,6 +44,29 @@ const createComment = async (req, res) => {
         return res.status(403).json({ message: '该帖子已禁止评论' });
       }
 
+      const contentAnalysis = analyzeContent(sanitizedContent);
+
+      let moderationStatus = 'auto_approved';
+      let commentStatus = 'published';
+      let isAutoHidden = false;
+      let autoHiddenReason = '';
+
+      if (contentAnalysis.isAggressive) {
+        if (shouldAutoHide(contentAnalysis.aggressiveScore)) {
+          moderationStatus = 'pending_review';
+          commentStatus = 'hidden';
+          isAutoHidden = true;
+          autoHiddenReason = '内容检测到攻击性语言，已自动隐藏';
+        } else if (needsReview(contentAnalysis.aggressiveScore)) {
+          moderationStatus = 'pending_review';
+        }
+      }
+
+      if (post.isCooling && !contentAnalysis.isAggressive) {
+        moderationStatus = 'pending_review';
+        commentStatus = 'hidden';
+      }
+
       let parentComment = null;
       if (parentId) {
         parentComment = await Comment.findById(parentId).session(session);
@@ -58,40 +83,94 @@ const createComment = async (req, res) => {
         return res.status(400).json({ message: '回复必须指定父评论' });
       }
 
+      const commentData = {
+        content: sanitizedContent,
+        postId,
+        authorId: req.user._id,
+        parentId: parentId || null,
+        replyToId: replyToId || null,
+        status: commentStatus,
+        moderationStatus,
+        isAggressive: contentAnalysis.isAggressive,
+        aggressiveScore: contentAnalysis.aggressiveScore,
+        aggressiveTypes: contentAnalysis.aggressiveTypes,
+        detectedBy: contentAnalysis.detectedBy,
+        originalContent: content,
+        isAutoHidden,
+        autoHiddenReason,
+        ip: req.ip || '',
+        userAgent: req.get('User-Agent') || ''
+      };
+
       const comment = await Comment.create(
-        [{
-          content: sanitizedContent,
-          postId,
-          authorId: req.user._id,
-          parentId: parentId || null,
-          replyToId: replyToId || null
-        }],
+        [commentData],
         { session }
       );
 
       const newComment = comment[0];
 
-      await Post.findByIdAndUpdate(
-        postId,
-        {
-          $inc: { commentsCount: 1 },
-          lastCommentedAt: Date.now()
-        },
-        { session }
-      );
+      if (contentAnalysis.isAggressive) {
+        const currentAggressiveCount = await Comment.countDocuments({
+          postId,
+          isAggressive: true,
+          status: { $ne: 'deleted' }
+        }).session(session);
 
-      await User.findByIdAndUpdate(
-        req.user._id,
-        { $inc: { commentsCount: 1 } },
-        { session }
-      );
+        const currentReportsCount = post.reportsCount || 0;
 
-      if (parentComment) {
-        await Comment.findByIdAndUpdate(
-          parentId,
-          { $inc: { repliesCount: 1 } },
+        const coolingCheck = shouldEnterCoolingPeriod({
+          aggressiveCommentsCount: currentAggressiveCount + 1,
+          reportsCount: currentReportsCount,
+          commentsCount: post.commentsCount + 1
+        });
+
+        if (coolingCheck.shouldCool && !post.isCooling) {
+          await Post.findByIdAndUpdate(
+            postId,
+            {
+              $set: {
+                isCooling: true,
+                coolingReason: coolingCheck.reason,
+                coolingStartedAt: new Date(),
+                coolingEndAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+                isAuthorEditDisabled: true,
+                aggressiveCommentsCount: currentAggressiveCount + 1
+              }
+            },
+            { session }
+          );
+        } else {
+          await Post.findByIdAndUpdate(
+            postId,
+            { $set: { aggressiveCommentsCount: currentAggressiveCount + 1 } },
+            { session }
+          );
+        }
+      }
+
+      if (moderationStatus !== 'pending_review') {
+        await Post.findByIdAndUpdate(
+          postId,
+          {
+            $inc: { commentsCount: 1 },
+            lastCommentedAt: Date.now()
+          },
           { session }
         );
+
+        await User.findByIdAndUpdate(
+          req.user._id,
+          { $inc: { commentsCount: 1 } },
+          { session }
+        );
+
+        if (parentComment) {
+          await Comment.findByIdAndUpdate(
+            parentId,
+            { $inc: { repliesCount: 1 } },
+            { session }
+          );
+        }
       }
 
       await newComment.populate([
@@ -99,10 +178,19 @@ const createComment = async (req, res) => {
         { path: 'replyToId', select: 'username avatar' }
       ]);
 
-      res.status(201).json({
-        message: '评论成功',
-        comment: newComment
-      });
+      if (moderationStatus === 'pending_review') {
+        res.status(201).json({
+          message: '评论已提交，正在等待审核',
+          comment: newComment,
+          needsReview: true,
+          isCooling: post.isCooling
+        });
+      } else {
+        res.status(201).json({
+          message: '评论成功',
+          comment: newComment
+        });
+      }
     });
   } catch (error) {
     console.error('创建评论错误:', error);
