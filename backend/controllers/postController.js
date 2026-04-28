@@ -1,5 +1,7 @@
 const marked = require('marked');
+const mongoose = require('mongoose');
 const { Post, User, Category, Comment, Like, Collect } = require('../models');
+const { xss } = require('../utils/security');
 
 const createPost = async (req, res) => {
   try {
@@ -239,38 +241,95 @@ const updatePost = async (req, res) => {
 };
 
 const deletePost = async (req, res) => {
+  const session = await mongoose.startSession();
+  
   try {
-    const { postId } = req.params;
+    await session.withTransaction(async () => {
+      const { postId } = req.params;
 
-    const post = await Post.findById(postId);
+      const post = await Post.findById(postId).session(session);
 
-    if (!post) {
-      return res.status(404).json({ message: '帖子不存在' });
-    }
+      if (!post) {
+        return res.status(404).json({ message: '帖子不存在' });
+      }
 
-    if (post.authorId.toString() !== req.user._id.toString() && 
-        req.user.role !== 'admin' && 
-        req.user.role !== 'moderator') {
-      return res.status(403).json({ message: '无权删除此帖子' });
-    }
+      if (post.authorId.toString() !== req.user._id.toString() && 
+          req.user.role !== 'admin' && 
+          req.user.role !== 'moderator') {
+        return res.status(403).json({ message: '无权删除此帖子' });
+      }
 
-    post.status = 'deleted';
-    await post.save();
+      if (post.status === 'deleted') {
+        return res.status(400).json({ message: '帖子已被删除' });
+      }
 
-    await User.findByIdAndUpdate(post.authorId, {
-      $inc: { postsCount: -1 }
-    });
+      const commentsToDelete = await Comment.find(
+        { postId, status: 'published' },
+        '_id authorId'
+      ).session(session);
 
-    await Category.findByIdAndUpdate(post.categoryId, {
-      $inc: { postsCount: -1 }
-    });
+      const deletedCommentsCount = commentsToDelete.length;
 
-    res.status(200).json({
-      message: '帖子删除成功'
+      await Comment.updateMany(
+        { postId, status: 'published' },
+        { $set: { status: 'deleted' } },
+        { session }
+      );
+
+      await Like.deleteMany(
+        {
+          $or: [
+            { targetType: 'post', targetId: postId },
+            { targetType: 'comment', targetId: { $in: commentsToDelete.map(c => c._id) } }
+          ]
+        },
+        { session }
+      );
+
+      await Collect.deleteMany(
+        { postId },
+        { session }
+      );
+
+      post.status = 'deleted';
+      await post.save({ session });
+
+      await User.findByIdAndUpdate(
+        post.authorId,
+        { $inc: { postsCount: -1, commentsCount: -deletedCommentsCount } },
+        { session }
+      );
+
+      await Category.findByIdAndUpdate(
+        post.categoryId,
+        { $inc: { postsCount: -1 } },
+        { session }
+      );
+
+      const uniqueCommentAuthors = [...new Set(commentsToDelete.map(c => c.authorId?.toString()))];
+      for (const authorId of uniqueCommentAuthors) {
+        if (authorId && authorId !== post.authorId.toString()) {
+          const authorCommentsCount = commentsToDelete.filter(
+            c => c.authorId?.toString() === authorId
+          ).length;
+          await User.findByIdAndUpdate(
+            authorId,
+            { $inc: { commentsCount: -authorCommentsCount } },
+            { session }
+          );
+        }
+      }
+
+      res.status(200).json({
+        message: '帖子删除成功',
+        deletedComments: deletedCommentsCount
+      });
     });
   } catch (error) {
     console.error('删除帖子错误:', error);
     res.status(500).json({ message: '删除帖子失败' });
+  } finally {
+    await session.endSession();
   }
 };
 
@@ -321,88 +380,181 @@ const toggleFeatured = async (req, res) => {
 };
 
 const likePost = async (req, res) => {
+  const session = await mongoose.startSession();
+
   try {
-    const { postId } = req.params;
+    await session.withTransaction(async () => {
+      const { postId } = req.params;
+      const userId = req.user._id;
 
-    const post = await Post.findById(postId);
-    if (!post || post.status !== 'published') {
-      return res.status(404).json({ message: '帖子不存在' });
-    }
+      const post = await Post.findById(postId).session(session);
+      if (!post || post.status !== 'published') {
+        return res.status(404).json({ message: '帖子不存在' });
+      }
 
-    const existingLike = await Like.findOne({
-      userId: req.user._id,
-      targetType: 'post',
-      targetId: postId
-    });
-
-    if (existingLike) {
-      await existingLike.deleteOne();
-      await Post.findByIdAndUpdate(postId, { $inc: { likesCount: -1 } });
-      
-      res.status(200).json({
-        message: '已取消点赞',
-        liked: false,
-        likesCount: post.likesCount - 1
-      });
-    } else {
-      await Like.create({
-        userId: req.user._id,
+      const existingLike = await Like.findOne({
+        userId,
         targetType: 'post',
         targetId: postId
-      });
-      await Post.findByIdAndUpdate(postId, { $inc: { likesCount: 1 } });
+      }).session(session);
 
-      res.status(200).json({
-        message: '点赞成功',
-        liked: true,
-        likesCount: post.likesCount + 1
-      });
-    }
+      if (existingLike) {
+        const deleteResult = await Like.deleteOne({
+          _id: existingLike._id
+        }).session(session);
+
+        if (deleteResult.deletedCount > 0) {
+          const updatedPost = await Post.findByIdAndUpdate(
+            postId,
+            { $inc: { likesCount: -1 } },
+            { new: true, session }
+          );
+
+          res.status(200).json({
+            message: '已取消点赞',
+            liked: false,
+            likesCount: updatedPost ? updatedPost.likesCount : Math.max(0, post.likesCount - 1)
+          });
+        } else {
+          res.status(400).json({ message: '取消点赞失败，请重试' });
+        }
+      } else {
+        const updateResult = await Like.findOneAndUpdate(
+          {
+            userId,
+            targetType: 'post',
+            targetId: postId
+          },
+          {
+            $setOnInsert: {
+              userId,
+              targetType: 'post',
+              targetId: postId,
+              createdAt: new Date()
+            }
+          },
+          {
+            upsert: true,
+            new: true,
+            setDefaultsOnInsert: true,
+            session
+          }
+        );
+
+        if (updateResult) {
+          const updatedPost = await Post.findByIdAndUpdate(
+            postId,
+            { $inc: { likesCount: 1 } },
+            { new: true, session }
+          );
+
+          res.status(200).json({
+            message: '点赞成功',
+            liked: true,
+            likesCount: updatedPost ? updatedPost.likesCount : post.likesCount + 1
+          });
+        } else {
+          res.status(400).json({ message: '点赞失败，请重试' });
+        }
+      }
+    });
   } catch (error) {
     console.error('点赞帖子错误:', error);
-    res.status(500).json({ message: '操作失败' });
+    if (error.code === 11000) {
+      res.status(400).json({ message: '已经点赞过了' });
+    } else {
+      res.status(500).json({ message: '操作失败' });
+    }
+  } finally {
+    await session.endSession();
   }
 };
 
 const collectPost = async (req, res) => {
+  const session = await mongoose.startSession();
+
   try {
-    const { postId } = req.params;
+    await session.withTransaction(async () => {
+      const { postId } = req.params;
+      const userId = req.user._id;
 
-    const post = await Post.findById(postId);
-    if (!post || post.status !== 'published') {
-      return res.status(404).json({ message: '帖子不存在' });
-    }
+      const post = await Post.findById(postId).session(session);
+      if (!post || post.status !== 'published') {
+        return res.status(404).json({ message: '帖子不存在' });
+      }
 
-    const existingCollect = await Collect.findOne({
-      userId: req.user._id,
-      postId
-    });
-
-    if (existingCollect) {
-      await existingCollect.deleteOne();
-      await Post.findByIdAndUpdate(postId, { $inc: { collectsCount: -1 } });
-      
-      res.status(200).json({
-        message: '已取消收藏',
-        collected: false,
-        collectsCount: post.collectsCount - 1
-      });
-    } else {
-      await Collect.create({
-        userId: req.user._id,
+      const existingCollect = await Collect.findOne({
+        userId,
         postId
-      });
-      await Post.findByIdAndUpdate(postId, { $inc: { collectsCount: 1 } });
+      }).session(session);
 
-      res.status(200).json({
-        message: '收藏成功',
-        collected: true,
-        collectsCount: post.collectsCount + 1
-      });
-    }
+      if (existingCollect) {
+        const deleteResult = await Collect.deleteOne({
+          _id: existingCollect._id
+        }).session(session);
+
+        if (deleteResult.deletedCount > 0) {
+          const updatedPost = await Post.findByIdAndUpdate(
+            postId,
+            { $inc: { collectsCount: -1 } },
+            { new: true, session }
+          );
+
+          res.status(200).json({
+            message: '已取消收藏',
+            collected: false,
+            collectsCount: updatedPost ? updatedPost.collectsCount : Math.max(0, post.collectsCount - 1)
+          });
+        } else {
+          res.status(400).json({ message: '取消收藏失败，请重试' });
+        }
+      } else {
+        const updateResult = await Collect.findOneAndUpdate(
+          {
+            userId,
+            postId
+          },
+          {
+            $setOnInsert: {
+              userId,
+              postId,
+              createdAt: new Date()
+            }
+          },
+          {
+            upsert: true,
+            new: true,
+            setDefaultsOnInsert: true,
+            session
+          }
+        );
+
+        if (updateResult) {
+          const updatedPost = await Post.findByIdAndUpdate(
+            postId,
+            { $inc: { collectsCount: 1 } },
+            { new: true, session }
+          );
+
+          res.status(200).json({
+            message: '收藏成功',
+            collected: true,
+            collectsCount: updatedPost ? updatedPost.collectsCount : post.collectsCount + 1
+          });
+        } else {
+          res.status(400).json({ message: '收藏失败，请重试' });
+        }
+      }
+    });
   } catch (error) {
     console.error('收藏帖子错误:', error);
-    res.status(500).json({ message: '操作失败' });
+    if (error.code === 11000) {
+      res.status(400).json({ message: '已经收藏过了' });
+    } else {
+      res.status(500).json({ message: '操作失败' });
+    }
+  } finally {
+    await session.endSession();
   }
 };
 
