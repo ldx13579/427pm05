@@ -12,6 +12,7 @@ const ChapterNote = require('./ChapterNote');
 const DeviceFingerprint = require('./DeviceFingerprint');
 const ReputationLog = require('./ReputationLog');
 const Appeal = require('./Appeal');
+const TokenBlacklist = require('./TokenBlacklist');
 
 module.exports = {
   User,
@@ -27,5 +28,6 @@ module.exports = {
   ChapterNote,
   DeviceFingerprint,
   ReputationLog,
-  Appeal
+  Appeal,
+  TokenBlacklist
 };
