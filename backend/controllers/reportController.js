@@ -5,6 +5,8 @@ const Comment = require('../models/Comment');
 const User = require('../models/User');
 const { shouldEnterCoolingPeriod, MODERATION_THRESHOLDS } = require('../utils/contentAnalysis');
 const { addHarmonyReputation } = require('../utils/reputation');
+const { revokeAllUserTokens } = require('../middleware/auth');
+const { WARNING_THRESHOLDS, BAN_ACTIONS } = require('../utils/permissions');
 
 const createReport = async (req, res) => {
   try {
@@ -251,6 +253,13 @@ const getReportById = async (req, res) => {
 
 const handleReport = async (req, res) => {
   const session = await mongoose.startSession();
+  
+  let needRevokeTokens = false;
+  let userIdToRevoke = null;
+  let revokeReason = '';
+  let revokeDescription = '';
+  let revokeBy = null;
+  let warningResult = null;
 
   try {
     await session.withTransaction(async () => {
@@ -307,34 +316,105 @@ const handleReport = async (req, res) => {
             target.status = 'deleted';
             await target.save({ session });
           } else if (report.targetType === 'user' && punishment === 'warn') {
-            const warning = {
-              reason: '违反社区规则',
+            const now = new Date();
+            
+            const activeWarnings = (target.warnings || []).filter(w => 
+              !w.isExpired && w.expiresAt > now
+            );
+
+            const newWarning = {
+              reason: 'violation_terms',
               description: reason || '举报核实',
               issuedBy: handledBy,
               referenceType: 'report',
               referenceId: report._id,
-              expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+              isExpired: false,
+              expiresAt: new Date(now.getTime() + WARNING_THRESHOLDS.WARNING_EXPIRY_DAYS * 24 * 60 * 60 * 1000)
             };
-            target.warnings = target.warnings || [];
-            target.warnings.push(warning);
-            target.warningsCount = (target.warningsCount || 0) + 1;
-            target.lastWarningAt = new Date();
-            await target.save({ session });
+
+            const newWarningsCount = activeWarnings.length + 1;
+            const threshold = WARNING_THRESHOLDS.getThresholdByCount(newWarningsCount);
+
+            let updates = {
+              warnings: [...(target.warnings || []), newWarning],
+              warningsCount: newWarningsCount,
+              lastWarningAt: now
+            };
+
+            if (threshold && threshold.action !== 'warning_only') {
+              if (threshold.action === 'comment_restriction') {
+                const restrictionData = BAN_ACTIONS.applyCommentRestriction(target, {
+                  reason: threshold.message,
+                  durationDays: threshold.durationDays,
+                  demotedBy: handledBy,
+                  postFrequencyLimit: threshold.restrictions?.postFrequencyLimit || 2
+                });
+                updates = { ...updates, ...restrictionData };
+              } else if (threshold.action === 'temporary_ban' || threshold.action === 'extended_ban') {
+                const banData = BAN_ACTIONS.applyTemporaryBan(target, {
+                  reason: threshold.message,
+                  durationDays: threshold.durationDays,
+                  bannedBy: handledBy
+                });
+                updates = { ...updates, ...banData };
+                
+                needRevokeTokens = true;
+                userIdToRevoke = target._id;
+                revokeReason = 'auto_ban';
+                revokeDescription = `警告自动升级：累积${newWarningsCount}次警告`;
+                revokeBy = handledBy;
+              } else if (threshold.action === 'permanent_ban') {
+                const banData = BAN_ACTIONS.applyPermanentBan(target, {
+                  reason: threshold.message,
+                  bannedBy: handledBy
+                });
+                updates = { ...updates, ...banData };
+                
+                needRevokeTokens = true;
+                userIdToRevoke = target._id;
+                revokeReason = 'auto_ban';
+                revokeDescription = `警告自动升级：累积${newWarningsCount}次警告（永久封禁）`;
+                revokeBy = handledBy;
+              }
+            }
+
+            await User.findByIdAndUpdate(target._id, updates, { session });
+
+            warningResult = {
+              warningsCount: newWarningsCount,
+              threshold: threshold ? {
+                action: threshold.action,
+                message: threshold.message
+              } : null,
+              escalated: threshold && threshold.action !== 'warning_only'
+            };
           } else if (report.targetType === 'user' && punishment === 'ban_temp') {
-            target.status = 'restricted';
-            target.banType = 'temporary';
-            target.banReason = reason || '违反社区规则';
-            target.banStartedAt = new Date();
-            target.banEndAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-            target.bannedBy = handledBy;
-            await target.save({ session });
+            const banData = BAN_ACTIONS.applyTemporaryBan(target, {
+              reason: reason || '违反社区规则',
+              durationDays: 7,
+              bannedBy: handledBy
+            });
+            
+            await User.findByIdAndUpdate(target._id, banData, { session });
+            
+            needRevokeTokens = true;
+            userIdToRevoke = target._id;
+            revokeReason = 'user_ban';
+            revokeDescription = reason || '违反社区规则（临时封禁）';
+            revokeBy = handledBy;
           } else if (report.targetType === 'user' && punishment === 'ban_perm') {
-            target.status = 'banned';
-            target.banType = 'permanent';
-            target.banReason = reason || '严重违反社区规则';
-            target.banStartedAt = new Date();
-            target.bannedBy = handledBy;
-            await target.save({ session });
+            const banData = BAN_ACTIONS.applyPermanentBan(target, {
+              reason: reason || '严重违反社区规则',
+              bannedBy: handledBy
+            });
+            
+            await User.findByIdAndUpdate(target._id, banData, { session });
+            
+            needRevokeTokens = true;
+            userIdToRevoke = target._id;
+            revokeReason = 'user_ban';
+            revokeDescription = reason || '严重违反社区规则（永久封禁）';
+            revokeBy = handledBy;
           }
         }
       } else {
@@ -347,15 +427,34 @@ const handleReport = async (req, res) => {
         });
       }
 
-      res.status(200).json({
+      const responseData = {
         message: action === 'approve' ? '举报已通过审核' : '举报已驳回',
         report: {
           _id: report._id,
           status: report.status,
           handledAt: report.handledAt
         }
-      });
+      };
+
+      if (warningResult) {
+        responseData.warningResult = warningResult;
+      }
+
+      if (needRevokeTokens) {
+        responseData.tokensRevoked = true;
+        responseData.revokeReason = revokeReason;
+      }
+
+      res.status(200).json(responseData);
     });
+
+    if (needRevokeTokens && userIdToRevoke) {
+      await revokeAllUserTokens(userIdToRevoke, revokeReason, {
+        description: revokeDescription,
+        revokedBy: revokeBy
+      });
+      console.log(`已吊销用户 ${userIdToRevoke} 的所有令牌，原因：${revokeReason}`);
+    }
   } catch (error) {
     console.error('处理举报错误:', error);
     res.status(500).json({ message: '处理举报失败' });
