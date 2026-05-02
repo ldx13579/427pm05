@@ -57,6 +57,22 @@ const chapterProgressSchema = new mongoose.Schema({
   lastNotedAt: {
     type: Date,
     default: null
+  },
+  lastHeartbeatAt: {
+    type: Date,
+    default: null
+  },
+  heartbeatSessionId: {
+    type: String,
+    default: null
+  },
+  sessionStartAt: {
+    type: Date,
+    default: null
+  },
+  sessionReadingTime: {
+    type: Number,
+    default: 0
   }
 }, {
   timestamps: true,

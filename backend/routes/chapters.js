@@ -17,6 +17,12 @@ router.put('/:chapterId', authenticate, chapterController.updateChapter);
 
 router.delete('/:chapterId', authenticate, chapterController.deleteChapter);
 
+router.post('/:chapterId/session/start', authenticate, chapterController.startReadingSession);
+
+router.post('/:chapterId/session/heartbeat', authenticate, chapterController.readingHeartbeat);
+
+router.post('/:chapterId/session/end', authenticate, chapterController.endReadingSession);
+
 router.put('/:chapterId/progress', authenticate, chapterController.updateChapterProgress);
 
 router.post('/:chapterId/collect', authenticate, chapterController.collectChapter);

@@ -1,9 +1,30 @@
 const express = require('express');
 const router = express.Router();
 const { commentController } = require('../controllers');
-const { authenticate, optionalAuth } = require('../middleware/auth');
+const { authenticate, authorize, optionalAuth } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validation');
 const { canComment, canLike } = require('../middleware/permissions');
+
+router.get(
+  '/pending', 
+  authenticate, 
+  authorize('admin', 'moderator'), 
+  commentController.getPendingReviews
+);
+
+router.put(
+  '/:commentId/approve', 
+  authenticate, 
+  authorize('admin', 'moderator'), 
+  commentController.approveComment
+);
+
+router.put(
+  '/:commentId/reject', 
+  authenticate, 
+  authorize('admin', 'moderator'), 
+  commentController.rejectComment
+);
 
 router.post(
   '/', 
@@ -25,6 +46,6 @@ router.post(
   commentController.likeComment
 );
 
-router.put('/:commentId/top', authenticate, commentController.toggleTop);
+router.put('/:commentId/top', authenticate, authorize('admin', 'moderator'), commentController.toggleTop);
 
 module.exports = router;

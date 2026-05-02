@@ -111,21 +111,25 @@ const createComment = async (req, res) => {
 
       const currentAggressiveCount = await Comment.countDocuments({
         postId,
-        isAggressive: true,
-        status: { $ne: 'deleted' }
+        isAggressive: true
+      }).session(session);
+
+      const totalCommentsCount = await Comment.countDocuments({
+        postId
       }).session(session);
 
       const newAggressiveCount = contentAnalysis.isAggressive 
         ? currentAggressiveCount + 1 
         : currentAggressiveCount;
 
+      const newTotalCommentsCount = totalCommentsCount + 1;
+
       const currentReportsCount = post.reportsCount || 0;
-      const newCommentsCount = post.commentsCount + 1;
 
       const coolingCheck = shouldEnterCoolingPeriod({
         aggressiveCommentsCount: newAggressiveCount,
         reportsCount: currentReportsCount,
-        commentsCount: newCommentsCount
+        commentsCount: newTotalCommentsCount
       });
 
       if (coolingCheck.shouldCool && !post.isCooling) {
@@ -732,6 +736,176 @@ const toggleTop = async (req, res) => {
   }
 };
 
+const getPendingReviews = async (req, res) => {
+  try {
+    const { 
+      page = 1, 
+      limit = 20, 
+      postId, 
+      isAggressive,
+      sortBy = 'createdAt',
+      sortOrder = 'asc'
+    } = req.query;
+
+    const query = {
+      moderationStatus: 'pending_review'
+    };
+
+    if (postId) query.postId = postId;
+    if (isAggressive !== undefined) query.isAggressive = isAggressive === 'true';
+
+    const sortOptions = {};
+    sortOptions[sortBy] = sortOrder === 'desc' ? -1 : 1;
+
+    const options = {
+      page: parseInt(page),
+      limit: parseInt(limit)
+    };
+
+    const total = await Comment.countDocuments(query);
+
+    const comments = await Comment.find(query)
+      .sort(sortOptions)
+      .skip((options.page - 1) * options.limit)
+      .limit(options.limit)
+      .populate([
+        { path: 'authorId', select: 'username avatar role' },
+        { path: 'postId', select: 'title status' }
+      ]);
+
+    const stats = {
+      totalPending: total,
+      totalAggressive: await Comment.countDocuments({ 
+        moderationStatus: 'pending_review', 
+        isAggressive: true 
+      }),
+      totalCooling: await Comment.countDocuments({ 
+        moderationStatus: 'pending_review' 
+      })
+    };
+
+    res.status(200).json({
+      comments,
+      stats,
+      pagination: {
+        page: options.page,
+        limit: options.limit,
+        total,
+        pages: Math.ceil(total / options.limit)
+      }
+    });
+  } catch (error) {
+    console.error('获取待审核评论错误:', error);
+    res.status(500).json({ message: '获取待审核评论失败' });
+  }
+};
+
+const approveComment = async (req, res) => {
+  const session = await mongoose.startSession();
+
+  try {
+    await session.withTransaction(async () => {
+      const { commentId } = req.params;
+      const { reason } = req.body;
+      const reviewerId = req.user._id;
+
+      const comment = await Comment.findById(commentId).session(session);
+
+      if (!comment) {
+        return res.status(404).json({ message: '评论不存在' });
+      }
+
+      if (comment.moderationStatus !== 'pending_review') {
+        return res.status(400).json({ message: '此评论不在待审核状态' });
+      }
+
+      comment.moderationStatus = 'approved';
+      comment.status = 'published';
+      comment.reviewedBy = reviewerId;
+      comment.reviewedAt = new Date();
+      comment.reviewReason = reason || '审核通过';
+      await comment.save({ session });
+
+      const post = await Post.findById(comment.postId).session(session);
+      if (post) {
+        await Post.findByIdAndUpdate(
+          comment.postId,
+          { 
+            $inc: { commentsCount: 1 },
+            $set: { lastCommentedAt: Date.now() }
+          },
+          { session }
+        );
+
+        await User.findByIdAndUpdate(
+          comment.authorId,
+          { $inc: { commentsCount: 1 } },
+          { session }
+        );
+
+        if (comment.parentId) {
+          await Comment.findByIdAndUpdate(
+            comment.parentId,
+            { $inc: { repliesCount: 1 } },
+            { session }
+          );
+        }
+      }
+
+      res.status(200).json({
+        message: '评论审核通过，已发布',
+        comment: {
+          _id: comment._id,
+          moderationStatus: comment.moderationStatus,
+          reviewedAt: comment.reviewedAt
+        }
+      });
+    });
+  } catch (error) {
+    console.error('审核通过评论错误:', error);
+    res.status(500).json({ message: '审核操作失败' });
+  } finally {
+    await session.endSession();
+  }
+};
+
+const rejectComment = async (req, res) => {
+  try {
+    const { commentId } = req.params;
+    const { reason } = req.body;
+    const reviewerId = req.user._id;
+
+    const comment = await Comment.findById(commentId);
+
+    if (!comment) {
+      return res.status(404).json({ message: '评论不存在' });
+    }
+
+    if (comment.moderationStatus !== 'pending_review') {
+      return res.status(400).json({ message: '此评论不在待审核状态' });
+    }
+
+    comment.moderationStatus = 'rejected';
+    comment.status = 'hidden';
+    comment.reviewedBy = reviewerId;
+    comment.reviewedAt = new Date();
+    comment.reviewReason = reason || '审核驳回';
+    await comment.save();
+
+    res.status(200).json({
+      message: '评论已驳回',
+      comment: {
+        _id: comment._id,
+        moderationStatus: comment.moderationStatus,
+        reviewedAt: comment.reviewedAt
+      }
+    });
+  } catch (error) {
+    console.error('驳回评论错误:', error);
+    res.status(500).json({ message: '操作失败' });
+  }
+};
+
 module.exports = {
   createComment,
   getPostComments,
@@ -739,5 +913,8 @@ module.exports = {
   updateComment,
   deleteComment,
   likeComment,
-  toggleTop
+  toggleTop,
+  getPendingReviews,
+  approveComment,
+  rejectComment
 };

@@ -524,6 +524,7 @@ const updateChapterProgress = async (req, res) => {
 const collectChapter = async (req, res) => {
   try {
     const { chapterId } = req.params;
+    const { readPercentage, scrollPosition } = req.body;
     const userId = req.user._id;
 
     const chapter = await Chapter.findById(chapterId);
@@ -555,17 +556,34 @@ const collectChapter = async (req, res) => {
         collected: false
       });
     } else {
+      const now = new Date();
+      const updateData = {
+        $set: { isCollected: true, collectedAt: now, lastReadAt: now }
+      };
+
+      if (readPercentage !== undefined) {
+        updateData.$set.readPercentage = Math.min(100, Math.max(0, readPercentage));
+        updateData.$set.isRead = readPercentage >= 90;
+      }
+      if (scrollPosition !== undefined) {
+        updateData.$set.scrollPosition = scrollPosition;
+      }
+
       await ChapterProgress.findOneAndUpdate(
         { userId, postId: chapter.postId, chapterId },
         {
-          $set: { isCollected: true, collectedAt: new Date() },
+          ...updateData,
           $setOnInsert: {
             userId,
             postId: chapter.postId,
-            chapterId
+            chapterId,
+            readCount: 1,
+            totalReadingTime: 0,
+            readPercentage: readPercentage !== undefined ? Math.min(100, Math.max(0, readPercentage)) : 0,
+            scrollPosition: scrollPosition !== undefined ? scrollPosition : 0
           }
         },
-        { upsert: true }
+        { upsert: true, new: true }
       );
 
       await Chapter.findByIdAndUpdate(chapterId, {
@@ -574,7 +592,9 @@ const collectChapter = async (req, res) => {
 
       res.status(200).json({
         message: '已收藏章节',
-        collected: true
+        collected: true,
+        readPercentage: readPercentage || 0,
+        scrollPosition: scrollPosition || 0
       });
     }
   } catch (error) {
@@ -748,6 +768,195 @@ const getChapterStats = async (req, res) => {
   }
 };
 
+const startReadingSession = async (req, res) => {
+  try {
+    const { chapterId } = req.params;
+    const { sessionId } = req.body;
+    const userId = req.user._id;
+
+    const chapter = await Chapter.findById(chapterId);
+
+    if (!chapter || chapter.status === 'deleted') {
+      return res.status(404).json({ message: '章节不存在' });
+    }
+
+    const now = new Date();
+    const newSessionId = sessionId || `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+
+    const progress = await ChapterProgress.findOneAndUpdate(
+      { userId, postId: chapter.postId, chapterId },
+      {
+        $set: {
+          heartbeatSessionId: newSessionId,
+          sessionStartAt: now,
+          lastHeartbeatAt: now,
+          sessionReadingTime: 0,
+          lastReadAt: now
+        },
+        $setOnInsert: {
+          userId,
+          postId: chapter.postId,
+          chapterId,
+          readCount: 1,
+          totalReadingTime: 0,
+          readPercentage: 0,
+          scrollPosition: 0
+        }
+      },
+      { upsert: true, new: true }
+    );
+
+    res.status(200).json({
+      message: '阅读会话已开始',
+      sessionId: newSessionId,
+      sessionStartAt: now,
+      progress: {
+        readPercentage: progress.readPercentage,
+        scrollPosition: progress.scrollPosition
+      }
+    });
+  } catch (error) {
+    console.error('开始阅读会话错误:', error);
+    res.status(500).json({ message: '开始阅读会话失败' });
+  }
+};
+
+const readingHeartbeat = async (req, res) => {
+  try {
+    const { chapterId } = req.params;
+    const { sessionId, readPercentage, scrollPosition, intervalMs } = req.body;
+    const userId = req.user._id;
+
+    const chapter = await Chapter.findById(chapterId);
+
+    if (!chapter || chapter.status === 'deleted') {
+      return res.status(404).json({ message: '章节不存在' });
+    }
+
+    const now = new Date();
+    const defaultInterval = intervalMs || 10000;
+
+    const progress = await ChapterProgress.findOne({
+      userId,
+      postId: chapter.postId,
+      chapterId
+    });
+
+    if (!progress) {
+      return res.status(400).json({ message: '请先开始阅读会话' });
+    }
+
+    let timeToAdd = defaultInterval;
+    if (progress.lastHeartbeatAt) {
+      const elapsedMs = now.getTime() - progress.lastHeartbeatAt.getTime();
+      const maxAllowedMs = defaultInterval * 3;
+      timeToAdd = Math.min(elapsedMs, maxAllowedMs);
+    }
+
+    const updateData = {
+      $set: {
+        lastHeartbeatAt: now,
+        lastReadAt: now
+      },
+      $inc: {
+        totalReadingTime: Math.round(timeToAdd / 1000),
+        sessionReadingTime: Math.round(timeToAdd / 1000)
+      }
+    };
+
+    if (readPercentage !== undefined) {
+      updateData.$set.readPercentage = Math.min(100, Math.max(0, readPercentage));
+      updateData.$set.isRead = readPercentage >= 90;
+    }
+    if (scrollPosition !== undefined) {
+      updateData.$set.scrollPosition = scrollPosition;
+    }
+    if (sessionId) {
+      updateData.$set.heartbeatSessionId = sessionId;
+    }
+
+    const updatedProgress = await ChapterProgress.findOneAndUpdate(
+      { userId, postId: chapter.postId, chapterId },
+      updateData,
+      { new: true }
+    );
+
+    res.status(200).json({
+      message: '心跳已记录',
+      addedSeconds: Math.round(timeToAdd / 1000),
+      progress: {
+        readPercentage: updatedProgress.readPercentage,
+        scrollPosition: updatedProgress.scrollPosition,
+        totalReadingTime: updatedProgress.totalReadingTime,
+        isRead: updatedProgress.isRead
+      }
+    });
+  } catch (error) {
+    console.error('阅读心跳错误:', error);
+    res.status(500).json({ message: '心跳处理失败' });
+  }
+};
+
+const endReadingSession = async (req, res) => {
+  try {
+    const { chapterId } = req.params;
+    const { readPercentage, scrollPosition } = req.body;
+    const userId = req.user._id;
+
+    const chapter = await Chapter.findById(chapterId);
+
+    if (!chapter || chapter.status === 'deleted') {
+      return res.status(404).json({ message: '章节不存在' });
+    }
+
+    const progress = await ChapterProgress.findOne({
+      userId,
+      postId: chapter.postId,
+      chapterId
+    });
+
+    if (!progress) {
+      return res.status(200).json({
+        message: '无活跃会话',
+        sessionEnded: false
+      });
+    }
+
+    const updateData = {
+      $set: {
+        heartbeatSessionId: null,
+        sessionStartAt: null,
+        lastHeartbeatAt: null
+      }
+    };
+
+    if (readPercentage !== undefined) {
+      updateData.$set.readPercentage = Math.min(100, Math.max(0, readPercentage));
+      updateData.$set.isRead = readPercentage >= 90;
+    }
+    if (scrollPosition !== undefined) {
+      updateData.$set.scrollPosition = scrollPosition;
+    }
+
+    const updatedProgress = await ChapterProgress.findOneAndUpdate(
+      { userId, postId: chapter.postId, chapterId },
+      updateData,
+      { new: true }
+    );
+
+    res.status(200).json({
+      message: '阅读会话已结束',
+      sessionEnded: true,
+      totalReadingTime: updatedProgress.totalReadingTime,
+      readPercentage: updatedProgress.readPercentage,
+      isRead: updatedProgress.isRead
+    });
+  } catch (error) {
+    console.error('结束阅读会话错误:', error);
+    res.status(500).json({ message: '结束阅读会话失败' });
+  }
+};
+
 module.exports = {
   createChapter,
   getChapterById,
@@ -757,5 +966,8 @@ module.exports = {
   updateChapterProgress,
   collectChapter,
   getMyCollectedChapters,
-  getChapterStats
+  getChapterStats,
+  startReadingSession,
+  readingHeartbeat,
+  endReadingSession
 };
