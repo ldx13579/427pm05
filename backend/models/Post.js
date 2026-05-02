@@ -96,6 +96,20 @@ const postSchema = new mongoose.Schema({
     ],
     default: null
   },
+  coolingTriggerType: {
+    type: String,
+    enum: [
+      'report_count',
+      'aggressive_percentage',
+      'manual',
+      'auto_detection'
+    ],
+    default: null
+  },
+  coolingTriggerCount: {
+    type: Number,
+    default: null
+  },
   coolingStartedAt: {
     type: Date,
     default: null

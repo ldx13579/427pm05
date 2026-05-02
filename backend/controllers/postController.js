@@ -21,6 +21,16 @@ const createPost = async (req, res) => {
     const htmlContent = marked.parse(content);
     const summary = content.replace(/[#*`\[\]\(\)>\-]/g, '').substring(0, 200);
 
+    const technicalAnalysis = analyzeForTechnical(content, tags || []);
+    const qualityIndicators = calculatePostQuality({
+      content,
+      commentsCount: 0,
+      likesCount: 0,
+      viewsCount: 0,
+      isFeatured: false,
+      isTop: false
+    });
+
     const post = await Post.create({
       title,
       content,
@@ -30,7 +40,11 @@ const createPost = async (req, res) => {
       authorId: req.user._id,
       tags: tags || [],
       coverImage: coverImage || '',
-      images: images || []
+      images: images || [],
+      isTechnicalPost: technicalAnalysis.isTechnical,
+      technicalTags: technicalAnalysis.technicalTags,
+      qualityScore: qualityIndicators.qualityScore,
+      isQualityPost: qualityIndicators.isQualityPost
     });
 
     await User.findByIdAndUpdate(req.user._id, {
@@ -41,6 +55,14 @@ const createPost = async (req, res) => {
       $inc: { postsCount: 1 }
     });
 
+    if (technicalAnalysis.isTechnical) {
+      await addTechnicalReputation(post.authorId, 'technical_answer', {
+        referenceType: 'post',
+        referenceId: post._id,
+        description: `发布技术帖子: ${title.substring(0, 50)}`
+      });
+    }
+
     await post.populate([
       { path: 'categoryId', select: 'name slug' },
       { path: 'authorId', select: 'username avatar role' }
@@ -48,7 +70,11 @@ const createPost = async (req, res) => {
 
     res.status(201).json({
       message: '帖子发布成功',
-      post
+      post: {
+        ...post.toObject(),
+        isTechnicalPost: technicalAnalysis.isTechnical,
+        qualityScore: qualityIndicators.qualityScore
+      }
     });
   } catch (error) {
     console.error('创建帖子错误:', error);

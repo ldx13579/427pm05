@@ -193,11 +193,15 @@ const getChapterById = async (req, res) => {
         { upsert: true }
       );
 
-      const uniqueView = await Chapter.findOne({ _id: chapterId, uniqueViewsCount: { $ne: userId });
-      if (uniqueView) {
+      const existingProgress = await ChapterProgress.findOne({
+        userId,
+        postId: chapter.postId,
+        chapterId
+      });
+      
+      if (!existingProgress) {
         await Chapter.findByIdAndUpdate(chapterId, {
-          $inc: { uniqueViewsCount: 1 },
-          $push: { uniqueViews: userId }
+          $inc: { uniqueViewsCount: 1 }
         });
       }
     }
@@ -657,37 +661,85 @@ const getChapterStats = async (req, res) => {
 
     const readProgresses = await ChapterProgress.find({ chapterId });
 
-    const readCount = readProgresses.filter(p => p.isRead).length;
-    const inProgressCount = readProgresses.filter(p => !p.isRead && p.readPercentage > 0).length;
+    const totalReaders = readProgresses.length;
+    const readCount = readProgresses.filter(p => p.isRead || p.readPercentage >= 90).length;
+    const inProgressCount = readProgresses.filter(p => !p.isRead && p.readPercentage > 0 && p.readPercentage < 90).length;
     const collectedCount = readProgresses.filter(p => p.isCollected).length;
 
-    const avgReadPercentage = readProgresses.length > 0
-      ? Math.round(readProgresses.reduce((sum, p) => sum + p.readPercentage, 0) / readProgresses.length
+    const dropoutReaders = readProgresses.filter(p => 
+      p.readPercentage > 0 && p.readPercentage < 50 && !p.isRead
+    ).length;
+    
+    const dropoutRate = totalReaders > 0 
+      ? Math.round((dropoutReaders / totalReaders) * 100)
       : 0;
 
-    const avgReadingTime = readProgresses.length > 0
-      ? Math.round(readProgresses.reduce((sum, p) => sum + p.totalReadingTime, 0) / readProgresses.length
+    const avgReadPercentage = totalReaders > 0
+      ? Math.round(readProgresses.reduce((sum, p) => sum + p.readPercentage, 0) / totalReaders)
+      : 0;
+
+    const completedReaders = readProgresses.filter(p => p.totalReadingTime > 0);
+    const avgReadingTime = completedReaders.length > 0
+      ? Math.round(completedReaders.reduce((sum, p) => sum + p.totalReadingTime, 0) / completedReaders.length)
       : 0;
 
     const noteCount = await ChapterNote.countDocuments({ chapterId, status: 'active' });
+
+    const readingTimeDistribution = {
+      '0-10秒': 0,
+      '11-30秒': 0,
+      '31-60秒': 0,
+      '1-5分钟': 0,
+      '5分钟以上': 0
+    };
+
+    const readPercentageDistribution = {
+      '0-25%': 0,
+      '26-50%': 0,
+      '51-75%': 0,
+      '76-100%': 0
+    };
+
+    readProgresses.forEach(p => {
+      if (p.totalReadingTime <= 10) readingTimeDistribution['0-10秒']++;
+      else if (p.totalReadingTime <= 30) readingTimeDistribution['11-30秒']++;
+      else if (p.totalReadingTime <= 60) readingTimeDistribution['31-60秒']++;
+      else if (p.totalReadingTime <= 300) readingTimeDistribution['1-5分钟']++;
+      else readingTimeDistribution['5分钟以上']++;
+
+      if (p.readPercentage <= 25) readPercentageDistribution['0-25%']++;
+      else if (p.readPercentage <= 50) readPercentageDistribution['26-50%']++;
+      else if (p.readPercentage <= 75) readPercentageDistribution['51-75%']++;
+      else readPercentageDistribution['76-100%']++;
+    });
 
     res.status(200).json({
       chapter: {
         _id: chapter._id,
         chapterNumber: chapter.chapterNumber,
-        title: chapter.title
+        title: chapter.title,
+        wordCount: chapter.wordCount,
+        readingTime: chapter.readingTime
       },
       stats: {
         viewsCount: chapter.viewsCount,
         uniqueViewsCount: chapter.uniqueViewsCount,
+        totalReaders,
         readsCount: readCount,
         inProgressCount,
         collectedCount,
         noteCount,
         avgReadPercentage,
         avgReadingTime,
+        dropoutRate,
+        dropoutReaders,
+        completionRate: totalReaders > 0 ? Math.round((readCount / totalReaders) * 100) : 0,
         commentsCount: chapter.commentsCount,
         likesCount: chapter.likesCount
+      },
+      distributions: {
+        readingTimeDistribution,
+        readPercentageDistribution
       }
     });
   } catch (error) {

@@ -76,14 +76,17 @@ const createReport = async (req, res) => {
             const coolingCheck = shouldEnterCoolingPeriod(post);
             
             if (coolingCheck.shouldCool && !post.isCooling) {
+              const durationMs = (coolingCheck.durationHours || 24) * 60 * 60 * 1000;
               await Post.findByIdAndUpdate(
                 targetId,
                 {
                   $set: {
                     isCooling: true,
                     coolingReason: coolingCheck.reason,
+                    coolingTriggerType: coolingCheck.triggerType,
+                    coolingTriggerCount: coolingCheck.triggerCount,
                     coolingStartedAt: new Date(),
-                    coolingEndAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+                    coolingEndAt: new Date(Date.now() + durationMs),
                     isAuthorEditDisabled: true
                   }
                 },
@@ -105,14 +108,17 @@ const createReport = async (req, res) => {
               const coolingCheck = shouldEnterCoolingPeriod(post);
               
               if (coolingCheck.shouldCool && !post.isCooling) {
+                const durationMs = (coolingCheck.durationHours || 24) * 60 * 60 * 1000;
                 await Post.findByIdAndUpdate(
                   comment.postId,
                   {
                     $set: {
                       isCooling: true,
                       coolingReason: coolingCheck.reason,
+                      coolingTriggerType: coolingCheck.triggerType,
+                      coolingTriggerCount: coolingCheck.triggerCount,
                       coolingStartedAt: new Date(),
-                      coolingEndAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+                      coolingEndAt: new Date(Date.now() + durationMs),
                       isAuthorEditDisabled: true
                     }
                   },

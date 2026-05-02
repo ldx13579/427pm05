@@ -109,43 +109,49 @@ const createComment = async (req, res) => {
 
       const newComment = comment[0];
 
-      if (contentAnalysis.isAggressive) {
-        const currentAggressiveCount = await Comment.countDocuments({
+      const currentAggressiveCount = await Comment.countDocuments({
+        postId,
+        isAggressive: true,
+        status: { $ne: 'deleted' }
+      }).session(session);
+
+      const newAggressiveCount = contentAnalysis.isAggressive 
+        ? currentAggressiveCount + 1 
+        : currentAggressiveCount;
+
+      const currentReportsCount = post.reportsCount || 0;
+      const newCommentsCount = post.commentsCount + 1;
+
+      const coolingCheck = shouldEnterCoolingPeriod({
+        aggressiveCommentsCount: newAggressiveCount,
+        reportsCount: currentReportsCount,
+        commentsCount: newCommentsCount
+      });
+
+      if (coolingCheck.shouldCool && !post.isCooling) {
+        const durationMs = (coolingCheck.durationHours || 24) * 60 * 60 * 1000;
+        await Post.findByIdAndUpdate(
           postId,
-          isAggressive: true,
-          status: { $ne: 'deleted' }
-        }).session(session);
-
-        const currentReportsCount = post.reportsCount || 0;
-
-        const coolingCheck = shouldEnterCoolingPeriod({
-          aggressiveCommentsCount: currentAggressiveCount + 1,
-          reportsCount: currentReportsCount,
-          commentsCount: post.commentsCount + 1
-        });
-
-        if (coolingCheck.shouldCool && !post.isCooling) {
-          await Post.findByIdAndUpdate(
-            postId,
-            {
-              $set: {
-                isCooling: true,
-                coolingReason: coolingCheck.reason,
-                coolingStartedAt: new Date(),
-                coolingEndAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-                isAuthorEditDisabled: true,
-                aggressiveCommentsCount: currentAggressiveCount + 1
-              }
-            },
-            { session }
-          );
-        } else {
-          await Post.findByIdAndUpdate(
-            postId,
-            { $set: { aggressiveCommentsCount: currentAggressiveCount + 1 } },
-            { session }
-          );
-        }
+          {
+            $set: {
+              isCooling: true,
+              coolingReason: coolingCheck.reason,
+              coolingTriggerType: coolingCheck.triggerType,
+              coolingTriggerCount: coolingCheck.triggerCount,
+              coolingStartedAt: new Date(),
+              coolingEndAt: new Date(Date.now() + durationMs),
+              isAuthorEditDisabled: true,
+              aggressiveCommentsCount: newAggressiveCount
+            }
+          },
+          { session }
+        );
+      } else {
+        await Post.findByIdAndUpdate(
+          postId,
+          { $set: { aggressiveCommentsCount: newAggressiveCount } },
+          { session }
+        );
       }
 
       if (moderationStatus !== 'pending_review') {

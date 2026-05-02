@@ -281,9 +281,10 @@ const escapeRegExp = (string) => {
 const MODERATION_THRESHOLDS = {
   AUTO_HIDE_SCORE: 70,
   PENDING_REVIEW_SCORE: 40,
-  COOLING_COMMENT_THRESHOLD: 5,
-  COOLING_REPORT_THRESHOLD: 3,
-  COOLING_AGGRESSIVE_THRESHOLD: 3
+  COOLING_DURATION_HOURS: 24,
+  COOLING_REPORT_THRESHOLD: 10,
+  COOLING_AGGRESSIVE_PERCENTAGE: 0.30,
+  COOLING_MIN_COMMENTS_FOR_PERCENTAGE: 5
 };
 
 const shouldAutoHide = (aggressiveScore) => {
@@ -304,28 +305,31 @@ const shouldEnterCoolingPeriod = (post) => {
     commentsCount = 0
   } = post;
 
-  if (aggressiveCommentsCount >= MODERATION_THRESHOLDS.COOLING_AGGRESSIVE_THRESHOLD) {
-    return {
-      shouldCool: true,
-      reason: 'aggressive_comments',
-      triggerCount: aggressiveCommentsCount
-    };
-  }
-
   if (reportsCount >= MODERATION_THRESHOLDS.COOLING_REPORT_THRESHOLD) {
     return {
       shouldCool: true,
       reason: 'multiple_reports',
-      triggerCount: reportsCount
+      triggerType: 'report_count',
+      triggerCount: reportsCount,
+      threshold: MODERATION_THRESHOLDS.COOLING_REPORT_THRESHOLD,
+      durationHours: MODERATION_THRESHOLDS.COOLING_DURATION_HOURS
     };
   }
 
-  if (commentsCount >= 100 && aggressiveCommentsCount >= 2) {
-    return {
-      shouldCool: true,
-      reason: 'controversial_topic',
-      triggerCount: commentsCount
-    };
+  if (commentsCount >= MODERATION_THRESHOLDS.COOLING_MIN_COMMENTS_FOR_PERCENTAGE) {
+    const aggressivePercentage = aggressiveCommentsCount / commentsCount;
+    if (aggressivePercentage >= MODERATION_THRESHOLDS.COOLING_AGGRESSIVE_PERCENTAGE) {
+      return {
+        shouldCool: true,
+        reason: 'aggressive_comments',
+        triggerType: 'aggressive_percentage',
+        triggerCount: aggressiveCommentsCount,
+        totalComments: commentsCount,
+        percentage: Math.round(aggressivePercentage * 100),
+        thresholdPercentage: Math.round(MODERATION_THRESHOLDS.COOLING_AGGRESSIVE_PERCENTAGE * 100),
+        durationHours: MODERATION_THRESHOLDS.COOLING_DURATION_HOURS
+      };
+    }
   }
 
   return { shouldCool: false, reason: null };
